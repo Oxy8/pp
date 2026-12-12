@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 import csv
 from dataclasses import dataclass
 import hashlib
+import io
 import itertools
 import json
 import math
@@ -31,6 +32,8 @@ class Case:
     bind: str = "cores"
     distribution: str = "block:cyclic"
     sockets: tuple = ()
+    threads: int = 1
+    schedule: str = "static"
 
     @property
     def ranks(self):
@@ -62,8 +65,25 @@ for baseline in tuple(CASES):
         CASES[baseline.replace("mpi-", "opt-")] = CASES[baseline]
 
 
+SOLVERS["hyb"] = ("mpi_hybrid", "sop_mpi")
+for label, nodes, per_node, threads, bind in (
+        ("socket", 4, 2, 10, "cores"), ("node", 4, 1, 20, "cores"),
+        ("socket-smt", 4, 2, 20, "threads"), ("node-smt", 4, 1, 40, "threads"),
+        ("single-node", 1, 2, 10, "cores"), ("omp-node", 1, 1, 20, "cores"),
+        ("smoke", 1, 1, 2, "cores")):
+    for schedule in ("static", "dynamic,1"):
+        suffix = "static" if schedule == "static" else "dynamic"
+        CASES[f"hyb-{label}-{suffix}"] = Case(nodes, per_node, bind, threads=threads, schedule=schedule)
+
+
+def atomic_text(path, content):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(content, encoding="utf-8")
+    temporary.replace(path)
+
+
 def write_json(path, data):
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    atomic_text(path, json.dumps(data, indent=2) + "\n")
 
 
 def sha256(path):
@@ -160,6 +180,39 @@ def pin_order(case, node):
     return cpus[:case.per_node]
 
 
+def rank_masks(case, node):
+    if case.threads == 1:
+        return [[cpu] for cpu in pin_order(case, node)]
+    packages = defaultdict(list)
+    for package, core, siblings in node["cores"]:
+        packages[package].append(siblings)
+    sockets = list(packages.values())
+    if case.per_node == 1:
+        groups = [[c for group in itertools.zip_longest(*sockets) for c in group if c]]
+    elif case.per_node == len(sockets):
+        groups = sockets
+    else:
+        raise ValueError(f"expected {case.per_node} sockets on {node['host']}")
+    lanes = 2 if case.bind == "threads" else 1
+    masks = []
+    for cores in groups:
+        selected = cores[:case.threads // lanes]
+        if len(selected) * lanes != case.threads or any(len(c) < lanes for c in selected):
+            raise ValueError(f"insufficient cores or SMT siblings on {node['host']}")
+        masks.append([c[lane] for lane in range(lanes) for c in selected])
+    return masks
+
+
+def verify_teams(case_dir, case, rows):
+    for row in rows:
+        with (case_dir / f"team-{row['rank']}.csv").open() as stream:
+            team = list(csv.DictReader(stream))
+        if (sorted(int(t["thread"]) for t in team) != list(range(case.threads))
+                or sorted(int(t["cpu"]) for t in team) != sorted(row["cpus"])
+                or any(int(t["allowed_cpus"]) != 1 for t in team)):
+            raise ValueError(f"OpenMP team size or binding differs for rank {row['rank']}")
+
+
 def verify_placement(rows, case):
     hosts = defaultdict(list)
     if sorted(row["rank"] for row in rows) != list(range(case.ranks)):
@@ -169,6 +222,15 @@ def verify_placement(rows, case):
     if len(hosts) != case.nodes or any(len(tasks) != case.per_node for tasks in hosts.values()):
         raise ValueError("node count or tasks per node disagrees with the requested placement")
     for host, tasks in hosts.items():
+        if case.threads > 1:
+            cores = [tuple(core) for task in tasks for core in task["cores"]]
+            lanes = 2 if case.bind == "threads" else 1
+            if (len(set(cores)) != len(cores) or any(len(task["cpus"]) != case.threads
+                    or len(task["cores"]) * lanes != case.threads for task in tasks)):
+                raise ValueError(f"{host}: hybrid rank masks overlap or have the wrong size")
+            if case.per_node > 1 and any(len({core[0] for core in task["cores"]}) != 1 for task in tasks):
+                raise ValueError(f"{host}: socket-local team spans sockets")
+            continue
         if any(len(task["cores"]) != 1 for task in tasks):
             raise ValueError(f"{host}: each rank must be bound within one physical core")
         cores = Counter(tuple(task["cores"][0]) for task in tasks)
@@ -189,11 +251,25 @@ def launch(case, plugin, program, nodes=None, case_dir=None):
     if nodes is None:
         return [*step, "--cpus-per-task=1", f"--distribution={case.distribution}", f"--cpu-bind={case.bind}", *program]
     hosts = ",".join(node["slurm_node"] for node in nodes)
+    if case.threads > 1:
+        # Reserve both SMT lanes of the cores available to each socket/node team.
+        step.append(f"--cpus-per-task={40 // case.per_node}")
     return [*step, f"--nodelist={hosts}", "--distribution=block", "--cpu-bind=none",
-            "bash", str(ROOT / "experiments" / "pin.sh"), str(case_dir), *program]
+            "bash", str(ROOT / "experiments" / "pin.sh"), str(case_dir), case.schedule, *program]
+
+
+class BudgetStop(Exception):
+    pass
+
+
+def check_budget():
+    stop_file = os.environ.get("SOP_STOP_FILE")
+    if stop_file and Path(stop_file).exists():
+        raise BudgetStop()
 
 
 def save_run(command, stdout, stderr, env=None):
+    check_budget()
     with stdout.open("w", encoding="utf-8") as output, stderr.open("w", encoding="utf-8") as errors:
         subprocess.run(command, cwd=ROOT, stdout=output, stderr=errors, check=True, env=env)
 
@@ -248,60 +324,66 @@ def run(args, topology_rows=None):
         if len(nodes) != case.nodes:
             raise ValueError(f"allocation has too few nodes for {name}")
         for node in nodes:
-            cpus = pin_order(case, node)
+            masks = rank_masks(case, node)
+            cpus = [",".join(map(str, mask)) for mask in masks]
             (case_dir / f"{node['host']}.cpus").write_text(" ".join(map(str, cpus)) + "\n")
     plugin = "none" if sequential else plan["mpi_plugin"]
     command = launch(case, plugin, [str(binary), str(input_path)], nodes, case_dir)
     write_json(case_dir / "environment.json", {
         "job_id": os.environ["SLURM_JOB_ID"], "nodelist": os.environ.get("SLURM_JOB_NODELIST"),
         "nodes": case.nodes, "ranks": case.ranks, "ranks_per_node": case.per_node,
-        "binding": case.bind, "distribution": case.distribution, "command": command,
+        "threads_per_rank": case.threads, "omp_schedule": case.schedule, "binding": case.bind, "distribution": case.distribution, "command": command,
         "binary_sha256": sha256(binary), "input_sha256": plan["input_sha256"],
         "slurm_version": subprocess.check_output(["srun", "--version"], text=True).strip(),
     })
     placement_file = case_dir / "placement.jsonl"
     save_run(launch(case, "none", ["python3", "-m", "experiments.diagnostics", "placement"], nodes, case_dir),
              placement_file, case_dir / "placement.stderr")
-    verify_placement([json.loads(line) for line in placement_file.read_text().splitlines()], case)
+    rows = [json.loads(line) for line in placement_file.read_text().splitlines()]
+    verify_placement(rows, case)
+    if case.threads > 1:
+        save_run(launch(case, plugin, [str(binary), "--placement", str(case_dir)], nodes, case_dir),
+                 case_dir / "teams.out", case_dir / "teams.stderr")
+        verify_teams(case_dir, case, rows)
 
     solution_file = output / "seq" / "solution.txt"
     expected = None if sequential else solution_file.read_bytes()
     samples = []
-    with (case_dir / "times.csv").open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(("phase", "run", "search_seconds"))
-        for phase, count in (("warmup", plan["warmups"]), ("measured", plan["repeats"])):
-            for index in range(1, count + 1):
-                stdout = case_dir / f"{phase}-{index}.out"
-                stderr = case_dir / f"{phase}-{index}.stderr"
-                save_run(command, stdout, stderr)
-                seconds = read_search_time(stderr)
-                result = stdout.read_bytes()
-                if expected is None:
-                    validate_reference(input_path, result.decode())
-                    expected = result
-                elif result != expected:
-                    raise ValueError(f"{stdout} differs from the sequential result")
-                writer.writerow((phase, index, seconds))
-                stream.flush()
-                if phase == "measured":
-                    samples.append(seconds)
-                print(f"{name} {phase} {index}: {seconds:.6f} s", flush=True)
-    if sequential:
-        solution_file.write_bytes(expected)
+    stream = io.StringIO()
+    writer = csv.writer(stream)
+    writer.writerow(("phase", "run", "search_seconds"))
+    for phase, count in (("warmup", plan["warmups"]), ("measured", plan["repeats"])):
+        for index in range(1, count + 1):
+            stdout = case_dir / f"{phase}-{index}.out"
+            stderr = case_dir / f"{phase}-{index}.stderr"
+            save_run(command, stdout, stderr)
+            seconds = read_search_time(stderr)
+            result = stdout.read_bytes()
+            if expected is None:
+                validate_reference(input_path, result.decode())
+                expected = result
+                atomic_text(solution_file, result.decode())
+            elif result != expected:
+                raise ValueError(f"{stdout} differs from the sequential result")
+            writer.writerow((phase, index, seconds))
+            atomic_text(case_dir / "times.csv", stream.getvalue())
+            if phase == "measured":
+                samples.append(seconds)
+            print(f"{name} {phase} {index}: {seconds:.6f} s", flush=True)
     write_json(case_dir / "summary.json", {
         "samples": len(samples), "mean_seconds": statistics.mean(samples),
         "sample_sd_seconds": statistics.stdev(samples), "min_seconds": min(samples), "max_seconds": max(samples),
     })
     if nodes is not None and not sequential:
+        check_budget()
         subprocess.run(["make", "-C", project, f"BUILD_DIR={build}", "profile"], cwd=ROOT, check=True)
         profiled = launch(case, plugin, [str(build / "sop_mpi_profile"), str(input_path)], nodes, case_dir)
         save_run(profiled, case_dir / "profile.out", case_dir / "profile.stderr",
                  env={**os.environ, "SOP_PROFILE_CSV": str(case_dir / "rank-phases.csv")})
         if (case_dir / "profile.out").read_bytes() != expected:
             raise ValueError(f"{name} profiled output differs from the sequential reference")
-        summarize_profile(case_dir, case.ranks, expected)
-        if case.ranks in (80, 160):
+        summarize_profile(case_dir, case, expected)
+        if case.ranks * case.threads in (80, 160):
             counter = launch(case, plugin, ["bash", str(ROOT / "experiments" / "counters.sh"),
                              str(case_dir), str(binary), str(input_path)], nodes, case_dir)
             save_run(counter, case_dir / "counters.out", case_dir / "counters.stderr")
@@ -309,7 +391,8 @@ def run(args, topology_rows=None):
                 raise ValueError(f"{name} hardware-counter run differs from the sequential reference")
 
 
-def summarize_profile(directory, ranks, expected):
+def summarize_profile(directory, case, expected):
+    ranks = case.ranks
     with (directory / "rank-phases.csv").open() as stream:
         rows = list(csv.DictReader(stream))
     if sorted(int(row["rank"]) for row in rows) != list(range(ranks)):
@@ -328,6 +411,9 @@ def summarize_profile(directory, ranks, expected):
                             if means["search_s"] else None,
         "candidate_imbalance": float(metrics["profile_sum_round_max_candidates"]) / means["candidates"]
                                if means["candidates"] else None,
+        "within_rank_thread_candidate_imbalance": (
+            float(metrics["profile_sum_local_max_thread_candidates"]) * case.threads / (means["candidates"] * ranks)
+            if case.threads > 1 and means["candidates"] else None),
         "control_pair_us": 1e6 * float(metrics["profile_control_pair_s"]),
     })
 
@@ -346,8 +432,10 @@ def batch(args):
     failures = {}
     phases = []
     for name in names:
+        check_budget()
         try:
             run(argparse.Namespace(output=output, case=name), nodes)
+            write_json(output / name / "complete.json", {"validated": True})
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             failures[name] = str(error)
             write_json(output / "failures.json", failures)
@@ -357,12 +445,14 @@ def batch(args):
         phase_file = output / name / "phases.json"
         if phase_file.exists():
             phases.append({"case": name, **json.loads(phase_file.read_text())})
-            with (output / "phases.csv").open("w", newline="") as stream:
+            with io.StringIO() as stream:
                 writer = csv.DictWriter(stream, fieldnames=phases[0])
                 writer.writeheader()
                 writer.writerows(phases)
-        with (output / "report.txt").open("w") as stream, redirect_stdout(stream):
+                atomic_text(output / "phases.csv", stream.getvalue())
+        with io.StringIO() as stream, redirect_stdout(stream):
             report(output)
+            atomic_text(output / "report.txt", stream.getvalue())
     print((output / "report.txt").read_text())
     if failures:
         raise ValueError(f"failed cases: {', '.join(failures)}")
@@ -403,7 +493,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     submission = commands.add_parser("submit", help="generate one input and schedule a set of configurations")
     submission.add_argument("--output", type=Path, required=True, help="fresh result directory")
-    submission.add_argument("--cases", nargs="+", choices=list(CASES)[1:], default=DEFAULT_CASES)
+    submission.add_argument("--cases", nargs="+", choices=[n for n in CASES if n.startswith(("mpi-", "opt-"))], default=DEFAULT_CASES)
     submission.add_argument("--size", type=int, default=1536)
     submission.add_argument("--profile", choices=PROFILES, default="loose")
     submission.add_argument("--seed", type=int, default=42)
@@ -446,6 +536,8 @@ def main():
             report(args.output)
         else:
             placement()
+    except BudgetStop:
+        parser.exit(75, "Stopped at a checkpoint before the next step.\n")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"diagnostics: {error}\n")
 

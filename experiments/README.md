@@ -1,4 +1,36 @@
-# One-job Hype comparison
+# Hype MPI and OpenMP comparison
+
+From the repository root, submit the full suite in one allocation. Four exclusive Hype nodes are reserved for up to ten hours. The job exits when the matrix finishes.
+
+```sh
+job=$(sbatch --parsable experiments/hybrid-suite.sbatch)
+echo "$job"
+squeue -j "$job"
+```
+
+| Workers across four nodes | MPI ranks × threads per rank | Comparison |
+| --- | --- | --- |
+| 80 on physical cores | 80 × 1, 8 × 10, 4 × 20 | Pure MPI, one team per socket, one team per node |
+| 160 on both SMT lanes | 160 × 1, 8 × 20, 4 × 40 | Same placements with hardware multithreading |
+| Fixed hybrid placement | Static vs. dynamic scheduling with chunk size one for dynamic | Local work balance and scheduling overhead |
+
+The first two workloads have 1,536 stops with loose and tight precedence constraints; seed 42 gives both the same coordinates and starting route. Both include the full four-node placement and schedule matrix. The loose workload also includes the original pure-MPI scaling and arithmetic comparisons, one-node controls with 20 MPI ranks, two teams of ten, and one OpenMP team of twenty, 10-rank socket affinity and a fixed four ranks on one vs. four nodes. A final 2,304-stop loose workload repeats the main comparisons with more candidate work per round. Each workload starts with one independently validated sequential reference. Each case gets one warmup, five measured runs and byte-for-byte checks of cost, move count and route. MPI cases also get separate phase profiles. The 80- and 160-worker cases attempt node-wide hardware counters.
+
+The runner discovers CPU IDs on each host. Each hybrid team gets explicit OpenMP places inside its rank's mask. For socket-local teams all places belong to one socket. A separate run through the MPI/OpenMP binary checks every thread's actual affinity before timing. The node-wide configuration allows the team to span sockets and initializes its rank's route data on the primary thread. The comparison includes this natural memory placement; it does not measure remote memory access directly.
+
+### Progress and time limit
+
+```sh
+tail -f "sop-hybrid-$job.log"
+cat "results/hybrid-$job/status.json"
+cat "results/hybrid-$job/comparison.csv"
+```
+
+Every validated sample is atomically checkpointed to its case's `times.csv`. The supervisor refreshes `comparison.csv` about every 30 seconds and at shutdown. It includes partial sample counts and medians, and reports speedups for completed comparisons. Each workload also has a `phases.csv`. The hybrid column `within_rank_thread_candidate_imbalance` compares the busiest thread each round with the average thread in its rank, weighted by candidate counts. A value of 1 means equal counts. Compare scheduling policies on elapsed time as well as balance.
+
+Slurm is asked for an advance warning five minutes before the limit. The supervisor also checks the end time. On warning it stops launching steps and gives the active step up to three minutes to finish, leaving time for cleanup. An unfinished repetition is excluded. The final `status.json` distinguishes a completed suite, a stop at the time budget and failures. To collect partial results, copy the entire `results/hybrid-<jobid>/` directory. A fresh submission writes a new job directory.
+
+## Earlier pure-MPI comparison
 
 Submit from the repository root on the login node.
 

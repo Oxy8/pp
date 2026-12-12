@@ -7,14 +7,15 @@ The solvers find a deterministic local optimum by relocating blocks of one to th
 | [sequential](sequential/README.md) | Sequential reference, correctness tests, and its original Slurm benchmark |
 | [mpi_baseline](mpi_baseline/README.md) | First MPI implementation and independent build |
 | [mpi_optimized](mpi_optimized/README.md) | MPI candidate search with guarded 64-bit arithmetic |
-| [experiments](experiments/README.md) | Hype configuration matrix and reporting for the sequential reference and MPI baseline |
+| [mpi_hybrid](mpi_hybrid/README.md) | MPI ranks with OpenMP teams and guarded 64-bit arithmetic |
+| [experiments](experiments/README.md) | Hype configuration matrix and reporting for the sequential, MPI and hybrid solvers |
 
 Build the solvers independently with `make -C sequential` and `make -C mpi_baseline`. Run `make test` for the sequential checks. Each solver writes its executable and compiler details to its own build directory.
 
-From the repository root on PCAD, submit one job for the sequential reference and both MPI implementations.
+From the repository root on PCAD, submit one job for the sequential reference, pure MPI implementations and hybrid solver.
 
 ```sh
-sbatch experiments/first-pass.sbatch
+sbatch experiments/hybrid-suite.sbatch
 ```
 
 The [experiment guide](experiments/README.md) describes the matrix, the measurements and how to retrieve the results.

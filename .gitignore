@@ -1,4 +1,4 @@
-/build/
-/results/
+build/
+results/
 /.mpi/
 __pycache__/

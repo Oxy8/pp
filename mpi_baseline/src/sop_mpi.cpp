@@ -13,6 +13,13 @@
 #include <tuple>
 #include <vector>
 
+#ifdef SOP_PROFILE
+#include "profile.hpp"
+#define PROFILE(expr) do { expr; } while (false)
+#else
+#define PROFILE(expr) do {} while (false)
+#endif
+
 namespace {
 
 using Cost = std::int64_t;
@@ -123,6 +130,8 @@ Move best_move(const Instance& in, const std::vector<Index>& position,
             const Point& last = in.points[route[end - 1]];
             WideCost removal = distance(in.points[route[start - 1]], in.points[route[end]])
                              - edges[start - 1] - edges[end - 1];
+            // The unchanged gap (start) is always in the feasible interval.
+            PROFILE(probe.candidates += latest - earliest);
             for (Index insert = earliest; insert <= latest; ++insert) {
                 if (insert == start) continue;
                 Index gap_after = insert < start ? insert : insert + length;
@@ -149,6 +158,7 @@ Result solve(Instance& in, int rank, int ranks, double& elapsed) {
     std::vector<WideCost> edges(route.size() - 1);
     Index moves = 0;
     for (;;) {
+        PROFILE(probe.begin_round());
         WideCost cost = 0;
         for (Index i = 0; i < route.size(); ++i) {
             position[route[i]] = i;
@@ -159,12 +169,15 @@ Result solve(Instance& in, int rank, int ranks, double& elapsed) {
         }
         if (cost > std::numeric_limits<Cost>::max()) throw std::runtime_error("route cost exceeds signed 64-bit range");
 
+        PROFILE(probe.split(Prep));
         Move local = best_move(in, position, edges, rank, ranks);
+        PROFILE(probe.split(Search));
         std::vector<Move> candidates;
         if (rank == 0) candidates.resize(static_cast<Index>(ranks));
         MPI_Gather(&local, static_cast<int>(sizeof(Move)), MPI_BYTE,
                    rank == 0 ? candidates.data() : nullptr, static_cast<int>(sizeof(Move)), MPI_BYTE,
                    0, MPI_COMM_WORLD);
+        PROFILE(probe.split(Gather));
         Move winner;
         if (rank == 0) {
             for (const Move& candidate : candidates) if (better(candidate, winner)) winner = candidate;
@@ -175,7 +188,9 @@ Result solve(Instance& in, int rank, int ranks, double& elapsed) {
             fields[1] = static_cast<std::int64_t>(winner.length);
             fields[2] = static_cast<std::int64_t>(winner.insert);
         }
+        PROFILE(probe.split(Select));
         MPI_Bcast(fields, 3, MPI_INT64_T, 0, MPI_COMM_WORLD);
+        PROFILE(probe.split(Broadcast));
         if (fields[0] == 0) {
             elapsed = MPI_Wtime();
             return {static_cast<Cost>(cost), moves};
@@ -187,6 +202,7 @@ Result solve(Instance& in, int rank, int ranks, double& elapsed) {
         else
             std::rotate(route.begin() + start, route.begin() + start + length, route.begin() + insert + length);
         ++moves;
+        PROFILE(probe.split(Apply));
     }
 }
 
@@ -220,6 +236,7 @@ int main(int argc, char** argv) {
     }
 
     // The timer starts before distributing input; parsing and validation above are excluded.
+    PROFILE(probe.distribution = MPI_Wtime());
     double started = rank == 0 ? MPI_Wtime() : 0.0;
     std::int64_t counts[2] = {rank == 0 ? static_cast<std::int64_t>(in.points.size()) : 0, 0};
     if (rank == 0) for (const auto& v : in.successors) counts[1] += static_cast<std::int64_t>(v.size());
@@ -250,6 +267,7 @@ int main(int argc, char** argv) {
         }
     }
     MPI_Barrier(MPI_COMM_WORLD);
+    PROFILE(probe.distribution = MPI_Wtime() - probe.distribution);
     double search_elapsed = 0;
     Result result{};
     try { result = solve(in, rank, ranks, search_elapsed); }
@@ -265,6 +283,7 @@ int main(int argc, char** argv) {
         std::cout << '\n';
         std::cerr << "search_seconds " << std::setprecision(12) << search_elapsed << '\n';
     }
+    PROFILE(probe.write(rank, ranks, sizeof(Move)));
     MPI_Finalize();
     return 0;
 }

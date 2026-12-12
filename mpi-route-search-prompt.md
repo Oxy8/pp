@@ -12,7 +12,7 @@ For local testing in this workspace, activate the MPICH 5.0.2 installation with 
 
 ## Sequential reference
 
-Base the MPI implementation on [the existing sequential solver](src/sop_seq.cpp). Read that source and use `make` to build `build/sop_seq`. Treat it as the behavioral reference. Given the same input, the MPI program must produce exactly the same cost, accepted move count, and ordered route, including on instances where tie-breaking affects the answer. Choose the parallel strategy and internal data structures yourself.
+Base the MPI implementation on [the existing sequential solver](sequential/src/sop_seq.cpp). Read that source and use `make -C sequential` to build `sequential/build/sop_seq`. Treat it as the behavioral reference. Given the same input, the MPI program must produce exactly the same cost, accepted move count, and ordered route, including on instances where tie-breaking affects the answer. Choose the parallel strategy and internal data structures yourself.
 
 Add the MPI implementation as a separate executable and Makefile target. Preserve the sequential source, build and test targets, and benchmark harness so the reference remains available for comparison.
 
@@ -37,7 +37,7 @@ Stop when no feasible move strictly improves the route. The result must be local
 
 ## Output and timing
 
-Accept the instance file path as the sole positional argument, as `build/sop_seq` does. Print exactly three lines to standard output once per run, in the sequential program's format.
+Accept the instance file path as the sole positional argument, as `sequential/build/sop_seq` does. Print exactly three lines to standard output once per run, in the sequential program's format.
 
 ```text
 cost <integer>
@@ -49,6 +49,6 @@ Print one `search_seconds <seconds>` line to standard error. Include MPI data di
 
 ## Validation and deliverables
 
-Run `make test` to verify the sequential reference. Consult the [harness](scripts/harness.py) and [benchmark instructions](README.md) for fixed cases and reproducible inputs. Compare the MPI program's standard output against `build/sop_seq` on the same inputs with one rank and several multi-rank configurations. Include a case where ties affect the route and a case with active precedence constraints. Compare timing separately.
+Run `make test` to verify the sequential reference. Consult the [harness](sequential/scripts/harness.py) and [benchmark instructions](sequential/README.md) for fixed cases and reproducible inputs. Compare the MPI program's standard output against `sequential/build/sop_seq` on the same inputs with one rank and several multi-rank configurations. Include a case where ties affect the route and a case with active precedence constraints. Compare timing separately.
 
 Provide the MPI source, the Makefile target, and build and run commands. Report the process counts and configurations you verified, with any configurations that require access to Hype identified separately. The objective is to minimize runtime while preserving the exact behavior above.

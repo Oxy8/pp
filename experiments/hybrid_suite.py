@@ -32,17 +32,31 @@ SCALING_CASES = (
 )
 
 
+def diversity_inputs():
+    # Rotate density order so a shortened run samples every size and density early.
+    densities = ("loose", "medium", "tight")
+    inputs = {}
+    for seed in (17, 73, 119):
+        for offset in range(3):
+            for i, size in enumerate((192, 384, 768, 1536)):
+                density = densities[(offset + i) % len(densities)]
+                inputs[f"n{size}-{density}-s{seed}"] = (size, density, seed)
+    return inputs
+
+
 def snapshot(output, matrix, repeats):
     """Summarize committed samples, including a partly finished case."""
     stream = io.StringIO()
     writer = csv.writer(stream)
     writer.writerow(("profile", "case", "ranks", "threads_per_rank", "workers", "status",
                      "measured", "planned", "median_s", "mean_s", "speedup_vs_seq_median",
-                     "speedup_vs_matched_opt_mpi_median"))
+                     "speedup_vs_matched_opt_mpi_median", "sample_sd_s", "accepted_moves"))
     for profile, names in matrix.items():
         folder = output / profile
         failed = folder / "failures.json"
         failures = json.loads(failed.read_text()) if failed.exists() else {}
+        solution = folder / "seq" / "solution.txt"
+        moves = int(solution.read_text().splitlines()[1].split()[1]) if solution.exists() else ""
         records = {}
         for name in names:
             case_dir = folder / name
@@ -72,12 +86,14 @@ def snapshot(output, matrix, repeats):
                 control += "-smt"
             writer.writerow((profile, name, case.ranks, case.threads, case.ranks * case.threads,
                              status, len(values), repeats, median, statistics.mean(values) if values else "",
-                             speedup("seq"), speedup(control) if name.startswith("hyb-") else ""))
+                             speedup("seq"), speedup(control) if name.startswith("hyb-") else "",
+                             statistics.stdev(values) if len(values) >= 2 else "", moves))
     atomic_text(output / "comparison.csv", stream.getvalue())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--diversity", action="store_true", help="36 paired inputs on a fixed placement")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--size", type=int, default=1536)
     parser.add_argument("--seed", type=int, default=42)
@@ -86,6 +102,8 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=[c for c in CASES if c != "seq"])
     parser.add_argument("--repeats", type=int, default=5)
     args = parser.parse_args()
+    if args.diversity and (args.size != 1536 or args.seed != 42 or tuple(args.profiles) != ("loose", "tight", "loose-large")):
+        parser.error("--diversity defines its own sizes, densities, and seeds")
     if args.size < 2 or args.repeats < 5 or len(set(args.profiles)) != len(args.profiles):
         parser.error("need size >= 2, repeats >= 5, and unique profiles")
     if args.cases and len(set(args.cases)) != len(args.cases):
@@ -93,11 +111,22 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     matrix = {}
-    for profile in args.profiles:
-        cases = CORE_CASES + (SCALING_CASES if profile == "loose" else ())
-        if profile == "loose-large":
-            cases = LARGE_CASES
-        matrix[profile] = ("seq", *(args.cases or cases))
+    if args.diversity:
+        inputs = diversity_inputs()
+        for key in inputs:
+            matrix[key] = ("seq", *(args.cases or ("mpi-4x20", "opt-4x20", "hyb-socket-static")))
+    else:
+        inputs = {}
+        for profile in args.profiles:
+            cases = CORE_CASES + (SCALING_CASES if profile == "loose" else ())
+            if profile == "loose-large":
+                cases = LARGE_CASES
+            matrix[profile] = ("seq", *(args.cases or cases))
+            inputs[profile] = ((3 * args.size // 2, "loose", args.seed) if profile == "loose-large"
+                               else (args.size, profile, args.seed))
+    write_json(output / "instances.json", {
+        key: dict(size=size, profile=density, seed=seed) for key, (size, density, seed) in inputs.items()
+    })
     write_json(output / "matrix.json", matrix)
 
     # Slurm sends the advance warning to this batch process (B:USR1).
@@ -118,11 +147,10 @@ def main():
         if reason or time.time() >= end - 300:
             reason = reason or "wall-time reserve"
             break
-        workload = "loose" if profile == "loose-large" else profile
-        size = 3 * args.size // 2 if profile == "loose-large" else args.size
+        size, workload, seed = inputs[profile]
         cmd = [sys.executable, "-u", "-m", "experiments.diagnostics", "batch",
                "--output", str(output / profile), "--profile", workload, "--size", str(size),
-               "--seed", str(args.seed), "--repeats", str(args.repeats), "--cases", *names[1:]]
+               "--seed", str(seed), "--repeats", str(args.repeats), "--cases", *names[1:]]
         write_json(output / "status.json", {"state": "running", "profile": profile})
         worker = subprocess.Popen(cmd, cwd=ROOT, start_new_session=True,
                                   env={**os.environ, "SOP_STOP_FILE": str(stop)})

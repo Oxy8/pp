@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 
 
 MAX_COST = (1 << 63) - 1
-PROFILES = {"loose": 1, "tight": 6}
+PROFILES = {"loose": 1, "medium": 3, "tight": 6}
 
 
 @dataclass(frozen=True)
@@ -335,7 +335,7 @@ def main():
     bench.add_argument("--output", type=Path, required=True, help="new directory for input and result artifacts")
     bench.add_argument("--build-info", type=Path, help="optional file containing compiler details")
     bench.add_argument("--sizes", type=int, nargs="+", default=[128, 256, 512])
-    bench.add_argument("--profiles", choices=PROFILES, nargs="+", default=list(PROFILES))
+    bench.add_argument("--profiles", choices=PROFILES, nargs="+", default=["loose", "tight"])
     bench.add_argument("--seeds", type=int, nargs="+", default=[42])
     bench.add_argument("--repeats", type=int, default=5)
     bench.add_argument("--warmups", type=int, default=1)
